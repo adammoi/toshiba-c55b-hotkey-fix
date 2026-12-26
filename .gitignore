@@ -1,0 +1,29 @@
+# Proprietary OEM firmware dumps, kernel drivers, and userland binaries (DO NOT COMMIT)
+firmware/
+drivers/
+userland/
+evidence/
+
+# Internal session notes & compiled/temp artifacts
+HANDOVER.md
+*.exe
+*.dll
+*.sys
+*.cat
+*.inf
+*.aml
+*.dsl
+*.etl
+*.log
+*.pdb
+*.tmp
+
+# Legacy exploratory RE probe scripts (kept local)
+tools/ToshibaFlashCards.cs
+tools/build.ps1
+tools/check_fn_signals.ps1
+tools/check_tvalz.ps1
+tools/collect_toshiba_ec.sh
+tools/exp_disable_thotkey.ps1
+tools/probe_tvalz_and_hid.ps1
+tools/test_tcrdevnt.ps1
