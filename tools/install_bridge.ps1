@@ -19,8 +19,20 @@ if (-not (Test-Path $srcExe)) {
     }
 }
 
-# Non-elevated phase: update current user's HKCU toast settings
+# Non-elevated phase: preflight diagnostics + update current user's HKCU toast settings
 if (-not $Elevated) {
+    try {
+        $kbClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E96B-E325-11CE-BFC1-08002BE10318}'
+        $upperFilters = (Get-ItemProperty -Path $kbClass -Name 'UpperFilters' -ErrorAction SilentlyContinue).UpperFilters
+        if ($upperFilters -and ($upperFilters | Where-Object { $_ -ieq 'CeKbFilter' })) {
+            Write-Warning "CeKbFilter.sys is active in keyboard UpperFilters. Running ToshibaNtfyBridge alongside CeKbFilter may cause double-triggered hotkeys (F4/F5/F12)."
+        }
+    } catch {
+    }
+    $lpc = Get-Service -Name 'LPCFilter' -ErrorAction SilentlyContinue
+    if (-not $lpc -or $lpc.Status -ne 'Running') {
+        Write-Warning "LPCFilter.sys service was not detected as Running. F4/F5/F12 bridging requires Compal LPCFilter.sys (\\.\LPCFilter)."
+    }
     if (-not $KeepToshibaToast) {
         $regPath = 'HKCU:\Software\TOSHIBA\FlashCards\Config'
         if (Test-Path $regPath) {
@@ -78,7 +90,7 @@ $settings = New-ScheduledTaskSettingsSet `
 
 Register-ScheduledTask `
     -TaskName $taskName `
-    -Description 'Compal ZSWAA 0x6E -> EC0.NTFY ACPI hotkey bridge + Linux-style OSD' `
+    -Description 'Compal ZSWAA 0x6E ACPI hotkey bridge (F4/F5/F12) + GNOME-style OSD' `
     -Action $action `
     -Trigger $trigger `
     -Principal $principal `

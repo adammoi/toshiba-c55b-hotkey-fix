@@ -560,7 +560,7 @@ namespace ToshibaNtfyBridge
 
     internal static class StateReader
     {
-        private const int SP_DISABLE_STATE = 0x10000171;
+        internal const int SP_DISABLE_STATE = 0x10000171;
 
         public static int GetTouchpadDisabled()
         {
@@ -653,11 +653,85 @@ namespace ToshibaNtfyBridge
         }
     }
 
+    internal static class TouchpadController
+    {
+        public static bool TryToggleDirect(Logger logger, out int newDisabledState)
+        {
+            newDisabledState = -1;
+            object api = null;
+            object dev = null;
+            try
+            {
+                Type apiType = Type.GetTypeFromProgID("SynCtrl.SynAPICtrl");
+                if (apiType == null)
+                {
+                    logger.Log("SynCtrl.SynAPICtrl ProgID unavailable");
+                    return false;
+                }
+                api = Activator.CreateInstance(apiType);
+                apiType.InvokeMember("Initialize", BindingFlags.InvokeMethod, null, api, null);
+                object hObj = apiType.InvokeMember("FindDevice", BindingFlags.InvokeMethod, null, api, new object[] { 0, 2, -1 });
+                int h = Convert.ToInt32(hObj);
+                if (h < 0)
+                {
+                    logger.Log("SynAPICtrl.FindDevice failed h=" + h);
+                    return false;
+                }
+                Type devType = Type.GetTypeFromProgID("SynCtrl.SynDeviceCtrl");
+                if (devType == null)
+                {
+                    logger.Log("SynCtrl.SynDeviceCtrl ProgID unavailable");
+                    return false;
+                }
+                dev = Activator.CreateInstance(devType);
+                devType.InvokeMember("Select", BindingFlags.InvokeMethod, null, dev, new object[] { h });
+                object origObj = devType.InvokeMember("GetLongProperty", BindingFlags.InvokeMethod, null, dev, new object[] { StateReader.SP_DISABLE_STATE });
+                int orig = Convert.ToInt32(origObj);
+                int target = (orig != 0) ? 0 : 1;
+                devType.InvokeMember("SetLongProperty", BindingFlags.InvokeMethod, null, dev, new object[] { StateReader.SP_DISABLE_STATE, target });
+                int after = Convert.ToInt32(devType.InvokeMember("GetLongProperty", BindingFlags.InvokeMethod, null, dev, new object[] { StateReader.SP_DISABLE_STATE }));
+                if ((after != 0) != (target != 0))
+                {
+                    logger.Log("SynCOM readback mismatch orig=" + orig + " target=" + target + " after=" + after);
+                    return false;
+                }
+                newDisabledState = (after != 0) ? 1 : 0;
+                logger.Log("SynCOM toggled touchpad " + (orig != 0 ? 1 : 0) + " -> " + newDisabledState);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                logger.Log("TouchpadController error: " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                ReleaseCom(dev);
+                ReleaseCom(api);
+            }
+        }
+
+        private static void ReleaseCom(object obj)
+        {
+            if (obj != null && Marshal.IsComObject(obj))
+            {
+                try
+                {
+                    Marshal.ReleaseComObject(obj);
+                }
+                catch (Exception)
+                {
+                }
+            }
+        }
+    }
+
     internal sealed class BridgeForm : Form
     {
         private const uint HOTKEY_F4_DISPLAY = 0x13Eu;
         private const uint HOTKEY_F4_DISPLAY_UP = 0x1BEu;
         private const uint HOTKEY_F5_TOUCHPAD = 0x13Fu;
+        private const uint HOTKEY_F5_TOUCHPAD_UP = 0x1BFu;
         private const uint HOTKEY_F12_AIRPLANE = 0x158u;
         private const uint HOTKEY_F12_AIRPLANE_UP = 0x1D8u;
         private const int POLL_INTERVAL_MS = 40;
@@ -677,6 +751,7 @@ namespace ToshibaNtfyBridge
         private int pollTicks;
         private int maxTicks;
         private int radioToggleBusy;
+        private bool lastF5HandledDirect;
 
         public BridgeForm(LpcAcpiBridge bridge, Logger logger, bool noOsd, bool noF12Osd, bool showLabel)
         {
@@ -711,6 +786,36 @@ namespace ToshibaNtfyBridge
                 throw new System.ComponentModel.Win32Exception(err, "RegisterRawInputDevices failed");
             }
             logger.Log("RawInput registered for TOS1106 keyboard break events");
+            LogEnvironmentWarnings();
+        }
+
+        private void LogEnvironmentWarnings()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4D36E96B-E325-11CE-BFC1-08002BE10318}", false))
+                {
+                    if (key != null)
+                    {
+                        string[] filters = key.GetValue("UpperFilters") as string[];
+                        if (filters != null)
+                        {
+                            for (int i = 0; i < filters.Length; i++)
+                            {
+                                if (filters[i] != null && string.Equals(filters[i], "CeKbFilter", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    logger.Log("WARNING: CeKbFilter is present in keyboard UpperFilters; running alongside ToshibaNtfyBridge may cause double-triggered hotkeys.");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.Log("Environment warning check failed: " + ex.Message);
+            }
         }
 
         protected override void WndProc(ref Message m)
@@ -843,22 +948,47 @@ namespace ToshibaNtfyBridge
                 return;
             }
 
-            int before = -1;
             if (code == HOTKEY_F5_TOUCHPAD)
             {
-                before = StateReader.GetTouchpadDisabled();
+                HandleF5();
+                return;
+            }
+            if (code == HOTKEY_F5_TOUCHPAD_UP)
+            {
+                if (lastF5HandledDirect)
+                {
+                    bridge.ClearHotkeyCode();
+                    return;
+                }
             }
 
             bool ok = bridge.CallEcNtfy();
-            logger.Log("EC0.NTFY ok=" + ok + " code=0x" + code.ToString("X") + " before=" + before);
+            logger.Log("EC0.NTFY ok=" + ok + " code=0x" + code.ToString("X"));
+        }
 
-            if (noOsd)
+        private void HandleF5()
+        {
+            int newDisabled;
+            if (TouchpadController.TryToggleDirect(logger, out newDisabled))
             {
+                lastF5HandledDirect = true;
+                if (!bridge.ClearHotkeyCode())
+                {
+                    logger.Log("F5 ClearHotkeyCode failed after direct toggle");
+                }
+                if (!noOsd)
+                {
+                    ShowStateOsd(HOTKEY_F5_TOUCHPAD, newDisabled);
+                }
                 return;
             }
-            if (code == HOTKEY_F5_TOUCHPAD)
+            lastF5HandledDirect = false;
+            int before = StateReader.GetTouchpadDisabled();
+            bool ok = bridge.CallEcNtfy();
+            logger.Log("F5 fallback EC0.NTFY ok=" + ok + " before=" + before);
+            if (!noOsd)
             {
-                StartPoll(code, before);
+                StartPoll(HOTKEY_F5_TOUCHPAD, before);
             }
         }
 
